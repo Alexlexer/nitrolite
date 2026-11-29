@@ -1,4 +1,5 @@
 mod acer;
+mod agent;
 mod calib;
 mod elevate;
 mod monitor;
@@ -57,6 +58,87 @@ fn main() {
         if let Err(e) = calib::analyze(path) {
             eprintln!("error: {e}");
             std::process::exit(1);
+        }
+        return;
+    }
+
+    // Read-only inspection of AcerAgentService device state (fan control).
+    // No elevation and, by construction, no writes: see src/agent.rs.
+    if cmd == "fan-state" {
+        let as_json = args.iter().any(|a| a == "--json");
+        let fc = agent::fan_control();
+
+        if as_json {
+            let snapshot = serde_json::json!({
+                "agent_version": agent::version(),
+                "fan_control": fc,
+                "agent_mode": agent::operating_mode(),
+                "rpm": crate::monitor::read().map(|m| serde_json::json!({
+                    "cpu": m.cpu_fan_rpm, "gpu": m.gpu_fan_rpm, "sys": m.sys_fan_rpm,
+                })),
+                "temp_c": crate::monitor::read().map(|m| serde_json::json!({
+                    "cpu": m.cpu_temp_c, "gpu": m.gpu_temp_c,
+                })),
+            });
+            println!("{snapshot}");
+        } else {
+            println!(
+                "agent version : {}",
+                agent::version().unwrap_or_else(|| "unavailable".into())
+            );
+            match &fc {
+                Some(fc) => {
+                    println!("fan mode      : {} ({})", fc.mode_name(), fc.mode);
+                    for f in &fc.custom_fan_data {
+                        println!(
+                            "  {:<4} index {}  auto {}  speed {}%",
+                            f.fan_name, f.fan_index, f.fan_custom_auto, f.fan_custom_speed
+                        );
+                    }
+                }
+                None => println!("fan mode      : unavailable"),
+            }
+            if let Some(m) = agent::operating_mode() {
+                println!("agent mode    : {m}");
+            }
+            if let Some(m) = crate::monitor::read() {
+                let fmt = |v: Option<u32>| v.map(|r| r.to_string()).unwrap_or_else(|| "--".into());
+                println!(
+                    "fans          : CPU {}  GPU {}  SYS {} RPM",
+                    fmt(m.cpu_fan_rpm),
+                    fmt(m.gpu_fan_rpm),
+                    fmt(m.sys_fan_rpm)
+                );
+                println!(
+                    "temps         : CPU {}  GPU {} C",
+                    m.cpu_temp_c
+                        .map(|t| format!("{t:.0}"))
+                        .unwrap_or_else(|| "--".into()),
+                    m.gpu_temp_c
+                        .map(|t| format!("{t:.0}"))
+                        .unwrap_or_else(|| "--".into())
+                );
+            }
+            println!("note          : read-only; no write was performed");
+        }
+        return;
+    }
+
+    // Render the fan-control write payload for review. Sends nothing, ever.
+    if cmd == "fan-plan" {
+        let speeds = parse_fan_speeds(&args);
+        match agent::fan_control() {
+            Some(current) => {
+                let (bytes, body) = agent::custom_fan_payload(&speeds, &current);
+                println!("payload (not transmitted):\n{body}");
+                println!("\nframe (not transmitted):\n  {}", hex(&bytes));
+                println!("\ncurrent mode: {} ({})", current.mode_name(), current.mode);
+                if speeds.is_empty() {
+                    println!("no --fan given; the payload would change nothing");
+                }
+                println!("\nThis build cannot write fan control: recovery must be verified first.");
+            }
+            None => eprintln!("AcerAgentService unavailable; cannot read current state"),
         }
         return;
     }
@@ -508,6 +590,38 @@ fn parse_num(s: &str) -> Option<u32> {
     } else {
         s.parse().ok()
     }
+}
+
+/// `--fan cpu=60 --fan gpu=55` → `[("CPU",60),("GPU",55)]`.
+fn parse_fan_speeds(args: &[String]) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let mut it = args.iter().peekable();
+    while let Some(a) = it.next() {
+        if a == "--fan" {
+            if let Some(spec) = it.next() {
+                if let Some((name, value)) = spec.split_once('=') {
+                    if let Ok(speed) = value.parse::<u64>() {
+                        let name = match name.to_ascii_lowercase().as_str() {
+                            "cpu" => "CPU",
+                            "gpu" => "GPU",
+                            _ => continue,
+                        };
+                        // Refuse values that could stop a fan.
+                        out.push((name.to_string(), speed.clamp(1, 100)));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
