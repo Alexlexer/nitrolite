@@ -66,7 +66,12 @@ fn rpm(value: Option<f64>) -> Option<u32> {
         .map(|v| v.round() as u32)
 }
 
-fn frame(command: u32, payload: &str) -> Vec<u8> {
+/// Build a frame for the one command this module can send.
+///
+/// The command id is baked in rather than taken as a parameter, so there is no
+/// generic "send an arbitrary command id" surface here either.
+fn frame(payload: &str) -> Vec<u8> {
+    let command = CMD_GET_MONITOR_DATA;
     let mut out = Vec::with_capacity(8 + payload.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&command.to_le_bytes());
@@ -94,15 +99,26 @@ fn json_complete(bytes: &[u8]) -> bool {
     false
 }
 
-pub fn parse_reply(text: &str) -> Option<Monitor> {
-    let envelope: Envelope = serde_json::from_str(text).ok()?;
-    // "0" is success; anything else means the service rejected the request.
-    if envelope.result.as_deref() != Some("0") {
-        return None;
-    }
-    let data = envelope.data?;
+#[cfg(test)]
+fn parse_reply(text: &str) -> Option<Monitor> {
+    parse_reply_diagnostic(text).ok()
+}
 
-    Some(Monitor {
+/// Parse a reply while preserving the reason a service result is unavailable.
+pub fn parse_reply_diagnostic(text: &str) -> Result<Monitor, String> {
+    let envelope: Envelope = serde_json::from_str(text)
+        .map_err(|e| format!("invalid monitor-service JSON reply: {e}"))?;
+    if envelope.result.as_deref() != Some("0") {
+        return Err(format!(
+            "monitor service returned result {}",
+            envelope.result.as_deref().unwrap_or("<missing>")
+        ));
+    }
+    let data = envelope
+        .data
+        .ok_or_else(|| "monitor service reply has no data object".to_string())?;
+
+    Ok(Monitor {
         cpu_fan_rpm: rpm(data.cpu_fan),
         gpu_fan_rpm: rpm(data.gpu_fan),
         sys_fan_rpm: rpm(data.sys_fan),
@@ -116,13 +132,23 @@ pub fn parse_reply(text: &str) -> Option<Monitor> {
 /// Returns `None` whenever the service is unavailable — it is part of the Acer
 /// stack, so it may be stopped, and the caller must degrade rather than fail.
 pub fn read() -> Option<Monitor> {
-    let address: SocketAddr = ADDRESS.parse().ok()?;
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(1000)).ok()?;
+    read_diagnostic().ok()
+}
+
+/// One request/response exchange with actionable connection/parse errors.
+pub fn read_diagnostic() -> Result<Monitor, String> {
+    let address: SocketAddr = ADDRESS
+        .parse()
+        .map_err(|e| format!("invalid monitor address {ADDRESS}: {e}"))?;
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(1000))
+        .map_err(|e| format!("cannot connect to Acer monitor service at {ADDRESS}: {e}"))?;
     stream
         .set_read_timeout(Some(Duration::from_millis(2000)))
-        .ok()?;
+        .map_err(|e| format!("cannot set monitor-service read timeout: {e}"))?;
 
-    stream.write_all(&frame(CMD_GET_MONITOR_DATA, "{}")).ok()?;
+    stream
+        .write_all(&frame("{}"))
+        .map_err(|e| format!("cannot send monitor request: {e}"))?;
 
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
@@ -135,11 +161,18 @@ pub fn read() -> Option<Monitor> {
                     break;
                 }
             }
-            Err(_) => break,
+            Err(e) => return Err(format!("monitor-service read failed: {e}")),
         }
     }
 
-    parse_reply(&String::from_utf8_lossy(&buf))
+    if buf.is_empty() {
+        return Err("monitor service closed the connection without a reply".into());
+    }
+    let text = String::from_utf8_lossy(&buf);
+    if !json_complete(&buf) {
+        return Err("monitor service reply ended before JSON was complete".into());
+    }
+    parse_reply_diagnostic(&text)
 }
 
 /// Poll the service on a background thread and publish the latest snapshot.
@@ -184,7 +217,7 @@ mod tests {
 
     #[test]
     fn frame_matches_the_recovered_format() {
-        let f = frame(CMD_GET_MONITOR_DATA, "{}");
+        let f = frame("{}");
         assert_eq!(&f[..4], b"ACER");
         assert_eq!(u32::from_le_bytes(f[4..8].try_into().unwrap()), 10);
         assert_eq!(&f[8..], b"{}");
@@ -204,6 +237,16 @@ mod tests {
     fn non_zero_result_is_a_failure_not_a_zero() {
         let bad = r#"{"result":"3"}"#;
         assert!(parse_reply(bad).is_none());
+        assert!(parse_reply_diagnostic(bad)
+            .unwrap_err()
+            .contains("result 3"));
+    }
+
+    #[test]
+    fn malformed_reply_has_a_diagnostic() {
+        assert!(parse_reply_diagnostic("not json")
+            .unwrap_err()
+            .contains("invalid monitor-service JSON"));
     }
 
     #[test]

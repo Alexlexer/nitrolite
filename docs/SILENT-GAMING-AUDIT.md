@@ -2,37 +2,31 @@
 
 Static analysis of `AcerAgentService`, `AcerSysMonitorService` and the NitroSense
 client (`app.asar`), plus read-only protocol probes. **No fan write has been
-performed.** Everything below is either quoted from a binary/script or observed
-from a read-only request; the two are labelled separately.
+performed, in any revision of this work.**
+
+Confidence labels used throughout:
+
+- **Confirmed** — read from source/binary or observed from a read-only request.
+- **Strongly supported** — several independent observations agree, but no
+  decisive proof.
+- **Hypothesis** — plausible, untested.
+- **Unknown** — no evidence; explicitly not guessed.
 
 ## Verdict for ANV15-51
 
-**`FAN_CONTROL` exists and is readable on this model, and it reports a `Custom`
-mode.** Whether the *write* is accepted is still unproven — that requires the
-bounded experiment in §9, which has not been run.
-
-The earlier `{"result":"3"}` dead end was **not** a capability refusal. It was a
-wrong-service error: `FAN_CONTROL` is served by `AcerAgentService` on **46933**,
-not by the fan-RPM service on 46753.
+`FAN_CONTROL` is exposed and readable, and reports `Auto`. A `Custom` enum value
+exists and per-fan capability metadata (0–100) is available — but **none of that
+proves the hardware accepts or honours a Custom write**. That remains untested.
 
 ## 1. Two services, one framing
 
 | Service | Port | Adapter in NitroSense | Serves |
 |---|---|---|---|
-| `AcerSysMonitorService` | 46753 | `SysMonitorAdaptor` | `GET_MONITOR_DATA` — fan RPM, temperatures, usage |
+| `AcerSysMonitorService` | 46753 | `SysMonitorAdaptor` | `GET_MONITOR_DATA` — RPM, temperatures, usage |
 | `AcerAgentService` | 46933 | `PSSdkAdapter` | device state: `FAN_CONTROL`, `OPERATING_MODE`, … |
-| `AcerSysMonitorService` | 46760 | (legacy WebSocket listener, `::`) | unused by the client |
+| `AcerSysMonitorService` | 46760 | (legacy WebSocket listener) | unused by the client |
 
-Evidence: client `connectToService()` bodies —
-
-```js
-// SysMonitorAdaptor
-const r = e ? 11111 : 46753;            // → AcerSysMonitorService
-// PSSdkAdapter
-const r = e ? 11111 : 46933;            // → AcerAgentService
-```
-
-Both use the same framing:
+Both use:
 
 ```
 "ACER"            4 bytes ASCII
@@ -40,68 +34,51 @@ uint32 LE         command id
 UTF-8 JSON        payload
 ```
 
-Replies are JSON objects `{"data": …, "request": "<name>", "result": "<code>"}`
-where `"0"` is success.
+Replies: `{"data": …, "request": "<name>", "result": "<code>"}`; `"0"` is success.
+
+An earlier investigation sent device commands to 46753 and saw `{"result":"3"}`
+for **every** function. That uniformity was the clue: it is a wrong-service
+error, not a capability refusal. The same requests succeed on 46933.
 
 ## 2. Command ids
 
-From `PacketID` in the client, confirmed present in `AcerAgentService.exe`:
+| Id | Command | Direction |
+|---|---|---|
+| 0 | `INITIALIZATION` | read |
+| 10 | `GET_MONITOR_DATA` (46753 only) | read |
+| 20 | `GET_UPDATED_DATA` | read |
+| 30 | `GET_CONNECTED_DEVICE` | read |
+| 100 | `SET_DEVICE_DATA` | **write** |
 
-| Id | Command |
-|---|---|
-| 0 | `INITIALIZATION` |
-| 20 | `GET_UPDATED_DATA` |
-| 30 | `GET_CONNECTED_DEVICE` |
-| 100 | `SET_DEVICE_DATA` |
-
-`AcerSysMonitorService` additionally serves `GET_MONITOR_DATA` (10).
+Only the read ids are representable in `src/agent.rs`; see §11.
 
 ## 3. Lifecycle
 
-**INITIALIZATION** — `{"Function":"VERSION"}`. Both services answer:
+**INITIALIZATION** takes a `Function` selector and returns different things per
+selector — it is a general capability/version query, not just a handshake:
 
-```json
-{ "data": "1.2.2108.1", "request": "VERSION", "result": "0" }   // agent :46933
-{ "data": "1.0.1019.0", "request": "VERSION", "result": "0" }   // monitor :46753
-```
-
-A session is not required for `GET_MONITOR_DATA`, and the agent answered
-`GET_UPDATED_DATA` both with and without a preceding `INITIALIZATION` on the same
-socket. The handshake is therefore informational, not a gate.
-
-**GET_UPDATED_DATA** — `{"Function":"<DEVICE>"}`. Returns that device's current
-value in `data`.
-
-**GET_CONNECTED_DEVICE** — `{}`. On this machine returns
-`{"data": null, "result": "1"}`. `result` `1` is a *success-ish* code distinct
-from `0`; the client treats non-`0` as "no value". This is the list of externally
-connected devices (lighting peripherals), not internal devices like fans.
-
-**SET_DEVICE_DATA** — `{"Function":"<DEVICE>","Parameter":<value>}`. For
-`FAN_CONTROL` the client passes the value through untouched (`__packReq` returns
-`t` unchanged for this device), so the wire payload is literally the fan-control
-object.
-
-## 4. Why `result: 3` appeared
-
-Probing **46753** with device commands returned `3` for every function, including
-ones that certainly exist (`AC_STATUS`, `BATTERY_BOOST`). That uniformity was the
-tell: a capability refusal would not hit every device identically. The same
-requests against **46933** succeed.
-
-`3` is therefore best read as *"this command is not handled by this service"*.
-
-## 5. FAN_CONTROL semantics
-
-**Modes** (`FAN_MODE`, from the client enum):
-
-| Value | Name |
+| Selector | Returns |
 |---|---|
-| 0 | `Auto` |
-| 1 | `Max` |
-| 2 | `Custom` |
+| `VERSION` | `"1.2.2108.1"` (agent), `"1.0.1019.0"` (monitor) |
+| `SUPPORT_FAN_CONTROL` | array of per-fan capability objects |
+| `SUPPORT_OPERATING_MODE` | array of supported mode names |
 
-**Payload**, captured read-only from this machine:
+**GET_UPDATED_DATA** returns a device's current value in `data`.
+
+**GET_CONNECTED_DEVICE** returns `{"data": null, "result": "1"}` here; `1` is a
+distinct non-error code meaning "nothing to report". It lists external devices,
+not internal fans.
+
+**SET_DEVICE_DATA** is the write path and is documented here for completeness
+only. See `docs/PROTOCOL.md` for framing; no executable code in this repository
+can construct or transmit it.
+
+## 4. FAN_CONTROL semantics
+
+**Modes** (`FAN_MODE`, client enum — **confirmed**): `Auto = 0`, `Max = 1`,
+`Custom = 2`.
+
+**Live state on this machine (confirmed by read):**
 
 ```json
 { "mode": 0,
@@ -110,107 +87,146 @@ requests against **46933** succeed.
     { "fan_custom_auto": 1, "fan_custom_speed": 100, "fan_index": 0, "fan_name": "GPU" } ] }
 ```
 
-Field semantics — **confirmed** by client construction sites, **hypothesis** where
-marked:
+**The device reports `Auto` (0).** `Custom` (2) is an enum value that appears only
+in a *rendered proposal* (`nitrolite fan-plan`), never in a reading. An earlier
+revision of this document said the device "reports a Custom mode"; that was
+wrong and is corrected here.
+
+**Field semantics:**
 
 | Field | Meaning | Status |
 |---|---|---|
-| `mode` | `FAN_MODE` above | confirmed |
-| `fan_name` | `"CPU"` / `"GPU"` / `"GPU2"` — the client's own `FanName` enum | confirmed |
-| `fan_custom_speed` | target speed, **0–100** (client defaults use 30) | confirmed scale, units unproven |
-| `fan_custom_auto` | `1` = this fan follows firmware; `0` = use `fan_custom_speed` | hypothesis |
-| `fan_index` | fan position within its device | ambiguous — see below |
+| `mode` | `FAN_MODE` selector | confirmed |
+| `fan_name` | `"CPU"` / `"GPU"` / `"GPU2"` | confirmed |
+| `fan_custom_speed` | value in the per-fan 0–100 range | range confirmed; unit semantic = see §6 |
+| `fan_custom_auto` | `0` = custom (explicit speed), `1` = auto | **confirmed** (client `R2 = {custom:0, auto:1}`) |
+| `fan_index` | per-device position, **not** a unique id here | strongly supported |
 
-**`fan_index` ambiguity:** the live device reports `GPU` with `fan_index: 0`,
-while the client's built-in default scenario lists `CPU` 0, `GPU` 0 and `GPU2` 1.
-So `fan_index` is *not* a unique global fan id, and code must key on `fan_name`.
+**`fan_index` is not an identifier on this model.** Both fans report `0` in the
+live object *and* in capability metadata, while the client's default scenario
+gives `GPU2` index `1`. Code must key on `fan_name`.
 
-**Per-fan limits exist:** `AcerAgentService.exe` contains the strings
-`fan_custom_min_speed` and `fan_custom_max_speed`, so the service holds a safe
-range per fan. Our read of the current state did **not** include those fields —
-they are probably returned when the device is in `Custom` mode, or through a
-request shape we have not found. **This must be resolved before choosing a
-speed**, otherwise a "60%" could mean something other than 60% of anything
-meaningful.
+## 5. Capability metadata
 
-**Write path** (client): `Co.setData(value)` → `pssdk.setDeviceData("FAN_CONTROL", value)`.
+`INITIALIZATION` + `{"Function":"SUPPORT_FAN_CONTROL"}` — **confirmed** read:
 
-## 6. Capability declaration
-
-`AcerAgentService.exe` contains `SUPPORT_FAN_CONTROL`, but
-`GET_UPDATED_DATA {"Function":"SUPPORT_FAN_CONTROL"}` returns `3`, as do the other
-`SUPPORT_*` names. Those strings most likely belong to the `INITIALIZATION`
-support blob, whose non-`VERSION` request shape we have not recovered.
-
-The capability verdict therefore rests on the **device itself answering**: the
-agent returns a well-formed `FAN_CONTROL` object with per-fan entries and a mode
-field. That is stronger evidence than a flag string.
-
-Also checked and dismissed: `ANV15_51` appears in a model list gated by
-`cte()`, which resolves to `Is2025Prezone` — a **UI naming** flag, not a hardware
-capability.
-
-## 7. What is confirmed vs hypothesis
-
-**Confirmed by source/binary**
-- Two services, ports 46753 and 46933, shared framing.
-- Command ids 0/20/30/100 and `GET_MONITOR_DATA` 10.
-- `FAN_MODE` = Auto 0 / Max 1 / Custom 2.
-- `FAN_CONTROL` payload shape and field names; `packReq` pass-through.
-- Client sends the whole object on write; nothing else is involved.
-
-**Confirmed by read-only hardware probe**
-- Agent version `1.2.2108.1`; monitor version `1.0.1019.0`.
-- `FAN_CONTROL` returns `mode 0`, two fans, `fan_custom_auto 1`, speed 100.
-- `OPERATING_MODE` returns `mode 4` (Performance), matching ACPI mode 4.
-- Device commands on 46753 fail with `3`; identical requests on 46933 succeed.
-
-**Hypothesis — requires the bounded experiment**
-- `Custom` mode is accepted on ANV15-51.
-- `fan_custom_auto = 0` + `fan_custom_speed = N` actually sets RPM.
-- Speed units are percent of the fan's range, and the service clamps.
-- Firmware still enforces a thermal minimum while in `Custom`.
-- Restoring `mode 0` returns control to firmware without a reboot.
-
-**Unknown / blocking**
-- `fan_custom_min_speed` / `fan_custom_max_speed` values on this model.
-- Whether `Custom` survives a suspend/resume or a service restart.
-- Whether Acer services overwrite `Custom` when the operating mode changes.
-
-## 8. Risk assessment
-
-Writing `FAN_CONTROL` is a *firmware-adjacent* action but not an EC poke: it goes
-through the vendor's own service, which owns the safe ranges. The realistic
-failure modes are (a) the write is ignored, (b) fan speeds drop below the
-firmware comfort envelope as temperatures rise, (c) the machine stays in `Custom`
-with a bad table after the tool exits.
-
-(b) is the serious one, and it is why any future controller needs a watchdog that
-restores `Auto` on exit, panic, or lost telemetry — not just a try/finally.
-
-## 9. Safe experiment (not yet run — needs explicit authorization)
-
-1. `fan-state --json > baseline.json` — captures mode, fan config, RPM, temps.
-2. Read `FAN_CONTROL`, keep the exact object for restore.
-3. Write `Custom` with **one** fan at a conservative speed above the observed
-   floor (e.g. CPU 60%, GPU left on `auto`), nothing else changed.
-4. Poll RPM + temperatures once per second for 60 s; abort and restore if CPU
-   exceeds a hard ceiling (e.g. 92 °C) or RPM does not move.
-5. Restore the original object verbatim; verify RPM returns within ±5%.
-6. Record: payload, replies, RPM trajectory, temperatures, restore result.
-
-The restore payload is the **original** `FAN_CONTROL` object with `mode` set back
-to `0` — not a fabricated one.
-
-## 10. Harness (implemented, read-only)
-
-```
-nitrolite fan-state          # mode, per-fan config, RPM, temps — no writes
-nitrolite fan-state --json   # same, machine-readable (snapshot for recovery)
-nitrolite fan-plan --fan cpu=60 --fan gpu=55
-                             # renders the exact SET_DEVICE_DATA frame, sends nothing
+```json
+[ { "fan_custom_max_speed":100, "fan_custom_min_speed":0, "fan_index":0, "fan_name":"CPU" },
+  { "fan_custom_max_speed":100, "fan_custom_min_speed":0, "fan_index":0, "fan_name":"GPU" } ]
 ```
 
-`src/agent.rs` contains **no** code path that transmits `SET_DEVICE_DATA`; the
-payload builder exists only so bytes can be reviewed. Speeds are clamped to
-1–100 at parse time so a fan can never be commanded to stop.
+This is **capability** (what a fan may be told to do), not live configuration
+(what it is doing). The two are separate keys in the snapshot for that reason.
+
+`SUPPORT_OPERATING_MODE` returns `["QUIET","DEFAULT","EXTREME","ECO"]` on this
+model — four modes, and **no `TURBO`**.
+
+## 6. Speed range and units
+
+- Capability range: **0–100** per fan (confirmed read).
+- Client UI slider: `min 0`, `max 100` (confirmed in the client template).
+- Live value `100` while fans spin ~4900 RPM ⇒ the value is **not RPM**
+  (confirmed by contradiction).
+
+**Not established:** that the number maps linearly, or at all, to RPM. A 0–100
+range does **not** establish an RPM mapping, and no evidence here shows what
+physical speed a given value produces. Treat it as an opaque 0–100 setting until
+a mapping is measured.
+
+## 7. Client-side policy worth knowing
+
+The vendor client's `CheckFanControl()` forces `Auto` when switching to `QUIET`
+or `ECO`, and `Max` for the Turbo button; otherwise it re-sends the active
+profile's fan object on mode change.
+
+This is **client policy**, not a firmware guarantee. It is *not* evidence that
+the firmware enforces a thermal floor.
+
+## 8. Live state vs cached state
+
+The getter is stable across repeated reads, is subscribed to by the client
+(push updates), and the service exposes `PSSocket::Get_Fan_Mode`.
+
+**Hypothesis (strongly supported):** the getter returns the service's current
+model of fan state. Whether that model mirrors firmware exactly — or is simply
+the last value written while in `Auto` — **cannot be distinguished without a
+write**, because the two are identical while nothing changes.
+
+## 9. Thermal safety and lifecycle
+
+| Question | Finding | Status |
+|---|---|---|
+| Firmware thermal floor in Custom? | No supporting evidence found; `AcerAgentService.exe` contains no thermal/watchdog/fallback strings | **Unknown** |
+| Custom survives a mode change? | Client re-sends the profile's fan object on mode change, so likely overwritten | strongly supported (client behaviour) |
+| Switching to QUIET/ECO restores Auto? | Yes — client forces `br.Auto` | confirmed (client code) |
+| Suspend/resume? | Client reconnects; no evidence it re-applies fan state | **Unknown** |
+| Fallback if the service exits? | No evidence either way | **Unknown** |
+
+A parser clamp to 1–100 in this repository protects *our* payloads; it says
+nothing about whether the hardware can be stopped at zero by another writer.
+
+## 10. What the hardening changed
+
+The application previously kept the write boundary by convention. It is now
+type-level:
+
+- `ReadCommand` has exactly two variants (`Initialization = 0`,
+  `GetUpdatedData = 20`). There is no variant, constructor, or `From<u32>` that
+  can produce command id 100.
+- `request()` accepts only `ReadCommand`, so a new caller cannot pass a write id.
+- The raw-frame API was removed. `FanPlan` is a data structure with no transport
+  representation; `fan-plan` prints it and cannot hand it to a socket.
+- `SET_DEVICE_DATA` remains documented in prose here and in `docs/PROTOCOL.md`,
+  deliberately separated from executable code.
+
+## 11. Snapshot contents
+
+`nitrolite fan-state [--json]` reports, in one atomic assembly:
+
+- `captured_at_unix_ms`
+- `agent_version`
+- `modes.agent` and `modes.acpi` — both exposed separately, so a disagreement is
+  visible rather than resolved behind the user's back
+- `power.adaptor_status` and `power.on_ac` (bitfield: bits 0/1 = AC, 2/3 = DC,
+  matching the vendor's `ou()`/`sz()` helpers)
+- `fan_capability` — per-fan limits, `null` when a limit is unknown
+- `fan_control` — live configuration, with **every field optional**
+- `telemetry` — one `GET_MONITOR_DATA` sample feeding RPM *and* temperatures
+  together, so they cannot disagree about when they were read
+
+Unavailable readings are `null`, and that holds for fan-control fields too:
+
+- a missing or malformed `mode` is `null` / `n/a` — **never** `Auto`;
+- a missing or malformed `fan_custom_speed` is `null` — **never** `0`, because
+  `0` is a real reading and would be indistinguishable from a stopped fan;
+- a real but unsupported integer mode (e.g. `7`) is preserved and displayed as
+  `Unknown (7)`, not coerced to a known mode;
+- a malformed `fan_name` is `null` and is never matched against capability
+  metadata, so it cannot inherit another fan's limits.
+
+Parsing accepts an unsigned integer or a numeric string; floats, negatives,
+booleans and arbitrary text all become `null` rather than being truncated.
+No value is substituted or estimated.
+
+## 12. Confirmed vs hypothesis (summary)
+
+**Confirmed:** two services and ports; command ids; `FAN_MODE` enum; live
+`FAN_CONTROL` returns Auto; `fan_custom_auto` 0/1 meaning; capability 0–100 range;
+`ADAPTOR_STATUS` bitfield; supported operating modes list lacking Turbo.
+
+**Strongly supported:** `fan_index` is not unique; getter reflects service state.
+
+**Hypothesis:** Custom mode is accepted by the hardware; the 0–100 setting maps
+to fan speed in some monotonic way; firmware enforces a floor.
+
+**Unknown:** RPM mapping; thermal floor; suspend/resume; persistence after exit;
+whether `fan_index` is validated on write.
+
+## 13. Harness
+
+```
+nitrolite fan-state [--json]      # read-only snapshot (see §11)
+nitrolite fan-plan --fan cpu=55   # prints a hypothetical plan; builds no frame
+```
+
+`src/agent.rs` contains no code path that transmits `SET_DEVICE_DATA`.

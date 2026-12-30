@@ -292,6 +292,8 @@ struct Data {
     cpu_source: CpuSource,
     /// Real fan speeds, when the Acer monitor service is reachable.
     monitor: Option<crate::monitor::Monitor>,
+    /// Live `FAN_CONTROL` device state from AcerAgentService (mode only today).
+    fan_control: Option<crate::agent::FanControl>,
     /// `Some(false)` while running on battery, where ECO is a real choice.
     on_ac: Option<bool>,
     cpu_temp: Option<f64>,
@@ -367,6 +369,7 @@ fn collect(
         mode,
         cpu_source,
         monitor: None, // filled from the background poller by the caller
+        fan_control: None,
         on_ac: wmi.power_online(),
         cpu_temp,
         gpu,
@@ -575,7 +578,13 @@ fn dashboard(
         rpm_line.chars().count(),
     ));
 
-    let caption = format!("Mode: {}", mode_name(data.mode));
+    // Fan-control mode is a different thing from the operating mode: it says
+    // whether the fans are on firmware control (Auto) or a fixed setting.
+    let fan_ctl = match &data.fan_control {
+        Some(fc) => fc.mode_name(),
+        None => "n/a",
+    };
+    let caption = format!("Mode: {} · Fan: {fan_ctl}", mode_name(data.mode));
     let cap_pad = cooling_w.saturating_sub(caption.chars().count() + 2) / 2;
     let cap_line = format!("{}{}", " ".repeat(cap_pad), caption);
     cooling_body.push((
@@ -898,6 +907,7 @@ pub fn run_once(wmi: &AcerWmi, nvml: Option<&Nvml>) -> Result<(), String> {
     let snapshot = crate::monitor::read();
     let mut data = collect(None, wmi, nvml, &mut meter, snapshot.as_ref());
     data.monitor = snapshot;
+    data.fan_control = crate::agent::fan_control();
 
     let mut out = io::stdout();
     let cpu_fan = fan_grid(0.0);
@@ -934,7 +944,56 @@ fn spawn_mode_change(value: u8) -> Result<Pending, String> {
     })
 }
 
+/// Keeps the console from pausing output while a text selection exists.
+///
+/// Windows conhost suspends every write to a console that has an active
+/// QuickEdit selection, which makes the TUI look frozen (0% CPU, blocked in
+/// `WriteConsole`) until a key is pressed. A stray click should not be able to
+/// stop the dashboard, so QuickEdit and mouse input are disabled while the TUI
+/// owns the screen and restored on exit.
+struct ConsoleQuiet(Option<(windows::Win32::Foundation::HANDLE, u32)>);
+
+impl Drop for ConsoleQuiet {
+    fn drop(&mut self) {
+        if let Some((handle, original)) = self.0 {
+            use windows::Win32::System::Console::{SetConsoleMode, CONSOLE_MODE};
+            unsafe {
+                let _ = SetConsoleMode(handle, CONSOLE_MODE(original));
+            }
+        }
+    }
+}
+
+fn quiet_console() -> ConsoleQuiet {
+    use windows::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, CONSOLE_MODE, ENABLE_EXTENDED_FLAGS,
+        ENABLE_MOUSE_INPUT, ENABLE_QUICK_EDIT_MODE, STD_INPUT_HANDLE,
+    };
+
+    unsafe {
+        let Ok(handle) = GetStdHandle(STD_INPUT_HANDLE) else {
+            return ConsoleQuiet(None);
+        };
+        let mut current = CONSOLE_MODE(0);
+        if GetConsoleMode(handle, &mut current).is_err() {
+            return ConsoleQuiet(None);
+        }
+
+        let quiet = CONSOLE_MODE(
+            (current.0 | ENABLE_EXTENDED_FLAGS.0)
+                & !ENABLE_QUICK_EDIT_MODE.0
+                & !ENABLE_MOUSE_INPUT.0,
+        );
+        if SetConsoleMode(handle, quiet).is_err() {
+            return ConsoleQuiet(None);
+        }
+        ConsoleQuiet(Some((handle, current.0)))
+    }
+}
 pub fn run(wmi: &AcerWmi, nvml: Option<&Nvml>) -> Result<(), String> {
+    // Before anything writes to the terminal: a stray selection must not be
+    // able to suspend console output and freeze the dashboard.
+    let _quiet = quiet_console();
     struct Guard;
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -955,6 +1014,8 @@ pub fn run(wmi: &AcerWmi, nvml: Option<&Nvml>) -> Result<(), String> {
     let mut meter = SysMeter::new();
     let _ = meter.sample();
     let fans = crate::monitor::shared(Duration::from_secs(1));
+    // Separate service, separate thread: the agent takes ~700 ms per call.
+    let fan_ctl = crate::agent::shared(Duration::from_secs(2));
     let snapshot = fans.lock().ok().and_then(|g| g.clone());
     let mut data = collect(None, wmi, nvml, &mut meter, snapshot.as_ref());
     data.monitor = snapshot;
@@ -1080,6 +1141,7 @@ pub fn run(wmi: &AcerWmi, nvml: Option<&Nvml>) -> Result<(), String> {
             let snapshot = fans.lock().ok().and_then(|g| g.clone());
             data = collect(Some(&data), wmi, nvml, &mut meter, snapshot.as_ref());
             data.monitor = snapshot;
+            data.fan_control = fan_ctl.lock().ok().and_then(|g| g.clone());
             data.status = status;
 
             // The power source changes on human timescales, not 500 ms ones.
@@ -1104,6 +1166,7 @@ pub fn run(wmi: &AcerWmi, nvml: Option<&Nvml>) -> Result<(), String> {
                                 data =
                                     collect(Some(&data), wmi, nvml, &mut meter, snapshot.as_ref());
                                 data.monitor = snapshot;
+                                data.fan_control = fan_ctl.lock().ok().and_then(|g| g.clone());
                                 data.status = status;
                             }
                         }
@@ -1134,6 +1197,10 @@ mod tests {
     fn sample_data() -> Data {
         Data {
             mode: 1,
+            fan_control: Some(crate::agent::FanControl {
+                mode: Some(0),
+                custom_fan_data: Vec::new(),
+            }),
             cpu_source: CpuSource::Service,
             monitor: Some(crate::monitor::Monitor {
                 cpu_fan_rpm: Some(4000),
@@ -1354,5 +1421,41 @@ mod tests {
             }
         }
         out
+    }
+    #[test]
+    fn cooling_panel_shows_the_live_fan_control_mode() {
+        let mut data = sample_data();
+        data.fan_control = Some(crate::agent::FanControl {
+            mode: Some(0),
+            custom_fan_data: Vec::new(),
+        });
+        let frame = frame_at(&data, 118, 32, 0.0).join("\n");
+        assert!(
+            frame.contains("Fan: Auto"),
+            "expected fan-control label: {frame}"
+        );
+    }
+
+    /// The operating mode and the fan-control mode are different things, and a
+    /// missing reading must never be presented as Auto.
+    #[test]
+    fn missing_fan_control_is_not_rendered_as_auto() {
+        let mut data = sample_data();
+        data.fan_control = None;
+        let frame = frame_at(&data, 118, 32, 0.0).join("\n");
+        assert!(frame.contains("Fan: n/a"), "expected n/a: {frame}");
+        assert!(!frame.contains("Fan: Auto"), "must not fabricate Auto");
+    }
+
+    #[test]
+    fn unsupported_fan_control_mode_shows_unknown_not_auto() {
+        let mut data = sample_data();
+        data.fan_control = Some(crate::agent::FanControl {
+            mode: Some(7),
+            custom_fan_data: Vec::new(),
+        });
+        let frame = frame_at(&data, 118, 32, 0.0).join("\n");
+        assert!(frame.contains("Fan: Unknown"), "expected Unknown: {frame}");
+        assert!(!frame.contains("Fan: Auto"));
     }
 }

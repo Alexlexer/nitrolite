@@ -31,7 +31,10 @@ Working, verified on hardware:
   Acer service stack.
 - **ECO** — selectable while unplugged (`[4]` in the TUI, menu entry in the tray),
   never stored as a preference.
-- **Two surfaces** — a tray icon and a full-screen TUI dashboard.
+- **Two surfaces** — a tray icon and a full-screen TUI dashboard. The dashboard
+  also shows the live **fan-control mode** (Auto / Max / Custom) from
+  AcerAgentService, kept separate from the operating mode and shown as `n/a`
+  when unavailable.
 
 See [docs/PLAN.md](docs/PLAN.md) for what is deliberately left out and why.
 
@@ -54,9 +57,13 @@ nitrolite tray    # tray icon — prompts for UAC
 Both self-elevate, so run them from any shell, or use the Desktop / Start Menu
 shortcuts. Launched from a shortcut the tray detaches from its console, so no
 stray command window is left behind; started from a terminal it keeps the
-console so its output stays visible. One-shot commands (`mode`, `temp`, `status`, `fans`) do **not**
+console so its output stays visible. One-shot commands (`mode`, `temp`, `status`, `fans`, `fan-state`) do **not**
 self-elevate — an elevated child gets its own console and its output would
 vanish — so run those from an elevated terminal.
+
+`nitrolite autostart install` creates a per-user Startup shortcut to the current
+executable. The tray still requests UAC approval at sign-in; `autostart remove`
+removes only that shortcut.
 
 The TUI fills the terminal with panels: CPU and GPU gauges with sparklines,
 memory and storage bars, a temperature history chart, and a cooling panel with
@@ -81,7 +88,12 @@ cargo build --release
 ```powershell
 nitrolite tray                            # tray icon: temps, RPM, mode menu
 nitrolite tui                             # terminal dashboard
+nitrolite --help                          # list commands
+nitrolite autostart install               # add tray to per-user Startup
+nitrolite autostart remove                # remove the Startup shortcut
 nitrolite fans                            # CPU / GPU / SYS fan RPM
+nitrolite fan-state --json                # read-only AgentService snapshot
+nitrolite fan-plan --fan CPU=55           # preview only; no fan write is sent
 nitrolite temp                            # ACPI thermal zones + GPU temperature
 nitrolite mode                            # current operating mode
 nitrolite mode set quiet --dry-run        # show payload, write nothing
@@ -175,9 +187,3 @@ tools/make_icon.py  regenerates assets/nitrolite.ico
 ## License
 
 MIT
-
-
-
-
-
-
